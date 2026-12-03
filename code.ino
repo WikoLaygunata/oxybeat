@@ -2,9 +2,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "MAX30105.h"
-// Catatan: v3 tidak lagi memakai heartRate.h / checkForBeat().
-// BPM dihitung dari autokorelasi jendela 4 detik (jauh lebih tahan terhadap
-// puncak ganda / takik dicrotic dan detak terlewat dibanding deteksi per-detak).
+// OXYBEAT v3.2 - Autokorelasi 4 detik + Linear Detrending (anti baseline drift)
 
 // ===================== KONFIGURASI OLED & I2C =====================
 #define SCREEN_WIDTH  128
@@ -30,14 +28,13 @@ const uint16_t SETTLE_SAMPLES      = 250;     // 2.5 detik kalibrasi Auto-AGC LE
 const uint32_t VALUE_UPDATE_MS     = 1500;    // Analisis & update angka tiap 1.5 detik
 const uint32_t DISPLAY_MS          = 500;     // Refresh layar & serial
 const float    MAX_BPM_STEP        = 2.5;     // Perubahan BPM maksimal per update
-const float    MAX_SPO2_STEP       = 1.0;     // Perubahan SpO2 maksimal per update
+const float    MAX_SPO2_STEP       = 1.5;     // Kecepatan penyesuaian SpO2
 
 // ===================== PARAMETER LED (arus rendah = sensor awet) =====================
-// 1 step = 0.2 mA. Duty cycle LED hanya ~8%, arus rata-rata sekitar 1 mA.
 const byte LED_START_AMP      = 0x1F;   // ~6.2 mA saat mengukur
 const byte LED_STANDBY_IR_AMP = 0x1F;   // IR saja untuk deteksi jari; Red MATI saat standby
 const byte MIN_LED_AMP        = 0x0A;   // ~2.0 mA
-const byte MAX_LED_AMP        = 0x3F;   // ~12.6 mA (jauh di bawah batas datasheet)
+const byte MAX_LED_AMP        = 0x3F;   // ~12.6 mA (aman untuk modul & regulator)
 const byte AGC_STEP           = 2;
 
 const long AGC_TARGET_LOW     = 40000;
@@ -51,23 +48,26 @@ const uint16_t OUT_BAND_SAMPLES  = 50;   // 0.5 detik berturut-turut
 
 // ===================== PARAMETER FILTER & ANALISIS BPM =====================
 const uint16_t WINDOW_SAMPLES    = 400;    // Jendela analisis 4 detik
-const uint16_t LAG_MIN           = 30;     // 200 BPM
-const uint16_t LAG_MAX           = 150;    // 40 BPM
-const float    DC_ALPHA          = 0.04f;  // [FIX] High-pass lebih responsif terhadap pergeseran tekanan jari
+const uint16_t LAG_MIN           = 43;     // Maksimal ~140 BPM (blokir harmonik T/2 ~150 BPM)
+const uint16_t LAG_MAX           = 120;    // Minimal 50 BPM (blokir subharmonik 2T ~40 BPM)
+const float    DC_ALPHA          = 0.04f;  // High-pass ~0.6 Hz
 const float    LP_ALPHA          = 0.20f;  // Low-pass 2 tahap ~2.5 Hz (redam takik dicrotic)
 const uint16_t FILTER_WARMUP_SAMPLES = 50; // Sampel awal filter dibuang
 const float    MOTION_RATIO      = 0.10f;  // Lonjakan DC > 10% = gerakan jari -> mulai ulang jendela
-const float    HR_MIN_QUALITY    = 0.35f;  // [FIX] Korelasi minimal agar hasil dipercaya (0..1)
-const float    PEAK_PICK_RATIO   = 0.85f;  // Pilih puncak pertama yang >= 85% puncak tertinggi
+const float    HR_MIN_QUALITY    = 0.35f;  // Korelasi minimal agar hasil dipercaya (0..1)
+const float    HR_INSTANT_QUALITY = 0.50f; // [FIX] Kualitas minimal agar estimasi ke-1 langsung tampil
+const float    PEAK_PICK_RATIO   = 0.75f;  // Pilih puncak pertama >= 75% puncak tertinggi (anti 2T)
 const float    HR_JUMP_RATIO     = 0.25f;  // Estimasi menyimpang > 25% dari median dianggap gangguan
 const byte     HR_BUF            = 5;      // Median dari 5 estimasi terakhir
+const byte     MIN_HR_EST        = 2;      // Butuh 2 estimasi jika kualitas awal di bawah 0.50
 
 // ===================== PARAMETER SPO2 =====================
-const float SPO2_MIN_VALID = 70.0f;
-const float AC_IR_MIN      = 30.0f;        // RMS AC minimal (hitungan ADC)
+const float SPO2_MIN_VALID = 85.0f;        // Tolak pembacaan artifak ekstrem di bawah 85%
+const float AC_IR_MIN      = 30.0f;        // RMS AC minimal untuk HR
+const float AC_IR_SPO2_MIN = 150.0f;       // Perfusi AC minimal agar rasio SpO2 akurat
 const float AC_RED_MIN     = 10.0f;
 const byte  SPO2_BUF       = 6;
-const byte  MIN_SPO2_EST   = 1;            // [FIX] Langsung tampil begitu 1 jendela 4 detik valid
+const byte  MIN_SPO2_EST   = 1;            // [FIX] Aman memakai 1 jendela karena sinyal sudah di-detrend
 
 // ===================== TIMEOUT & PROTEKSI =====================
 const uint32_t HR_TIMEOUT_MS      = 10000;   // Nilai BPM dipertahankan sampai 10 detik tanpa estimasi valid
@@ -153,7 +153,6 @@ float medianOf(const float *src, byte n) {
   return (tmp[n / 2 - 1] + tmp[n / 2]) / 2.0f;
 }
 
-// Mulai ulang jendela analisis (filter diinisialisasi ulang pada sampel berikutnya)
 void restartWindow() {
   winCount = 0;
   winHead = 0;
@@ -161,7 +160,6 @@ void restartWindow() {
   filtWarm = 0;
 }
 
-// Hanya mereset data hasil ukur. LED diatur terpisah (setLedStandby / setLedMeasure).
 void resetSensorData() {
   hrCount = 0;
   hrIdx = 0;
@@ -179,7 +177,6 @@ void resetSensorData() {
   restartWindow();
 }
 
-// Standby: Red mati, IR arus rendah (cukup untuk mendeteksi jari)
 void setLedStandby() {
   redLedAmp = 0;
   irLedAmp  = LED_STANDBY_IR_AMP;
@@ -187,7 +184,6 @@ void setLedStandby() {
   particleSensor.setPulseAmplitudeIR(irLedAmp);
 }
 
-// Mengukur: Red & IR di level awal, lalu disetel oleh Auto-AGC
 void setLedMeasure() {
   redLedAmp = LED_START_AMP;
   irLedAmp  = LED_START_AMP;
@@ -195,7 +191,6 @@ void setLedMeasure() {
   particleSensor.setPulseAmplitudeIR(irLedAmp);
 }
 
-// Buang sampel lama (saat Red masih mati) agar tidak mengganggu kalibrasi awal
 void flushSamples() {
   particleSensor.clearFIFO();
   while (particleSensor.available()) particleSensor.nextSample();
@@ -239,7 +234,6 @@ bool updateFingerState(long ir) {
 }
 
 // ===================== AUTO-AGC =====================
-// -1 = turunkan arus, +1 = naikkan arus, 0 = biarkan
 int8_t agcDirection(long value, byte amp) {
   if (value > AGC_TARGET_HIGH && amp > MIN_LED_AMP) return -1;
   if (value < AGC_TARGET_LOW  && amp < MAX_LED_AMP) return +1;
@@ -260,7 +254,6 @@ void runAutoAGC(long redValue, long irValue) {
   particleSensor.setPulseAmplitudeRed(redLedAmp);
 }
 
-// True jika sinyal sudah jauh di luar jangkauan DAN arus LED masih bisa disesuaikan
 bool signalOutOfBand(long redValue, long irValue) {
   int8_t dIr  = agcDirection(irValue, irLedAmp);
   int8_t dRed = agcDirection(redValue, redLedAmp);
@@ -270,7 +263,6 @@ bool signalOutOfBand(long redValue, long irValue) {
 }
 
 // ===================== FILTER & JENDELA =====================
-// Band-pass sederhana: high-pass (buang DC) + low-pass 2 tahap, untuk IR dan Red.
 void pushSample(long red, long ir) {
   float x = (float)ir;
   float y = (float)red;
@@ -285,7 +277,6 @@ void pushSample(long red, long ir) {
     return;
   }
 
-  // Lonjakan DC besar = jari bergeser/ditekan -> buang jendela, mulai ulang
   if (fabsf(x - dcIr) > MOTION_RATIO * dcIr) {
     restartWindow();
     return;
@@ -316,7 +307,6 @@ void pushSample(long red, long ir) {
   winHead = (winHead + 1) % WINDOW_SAMPLES;
   if (winCount < WINDOW_SAMPLES) winCount++;
 
-  // Indikator denyut di layar (kosmetik): zero-crossing naik dengan jeda minimal 300 ms
   if (prevAcIr < 0 && acIr >= 0 && (sampleCounter - lastPulseVisSample) > 30) {
     beatIndicator = !beatIndicator;
     lastPulseVisSample = sampleCounter;
@@ -326,12 +316,12 @@ void pushSample(long red, long ir) {
 
 // ===================== ANALISIS JENDELA =====================
 void updateSpO2(float acIr, float acRed) {
-  if (dcIr <= 0 || dcRed <= 0 || acIr < AC_IR_MIN || acRed < AC_RED_MIN) return;
+  if (dcIr <= 0 || dcRed <= 0 || acIr < AC_IR_SPO2_MIN || acRed < AC_RED_MIN) return;
 
   float R = (acRed / dcRed) / (acIr / dcIr);
   float raw = 110.0f - 25.0f * R;
 
-  if (R > 0.25f && R < 1.6f && raw >= SPO2_MIN_VALID) {
+  if (R > 0.25f && R < 1.3f && raw >= SPO2_MIN_VALID) {
     if (raw > 100.0f) raw = 100.0f;
     spo2Buf[spo2Idx] = raw;
     spo2Idx = (spo2Idx + 1) % SPO2_BUF;
@@ -343,7 +333,6 @@ void updateSpO2(float acIr, float acRed) {
   }
 }
 
-// Mengembalikan true jika BPM valid. SpO2 diperbarui lebih awal agar tidak terblokir kualitas HR.
 bool analyzeWindow(float &bpmOut, float &qualityOut) {
   if (winCount < WINDOW_SAMPLES) return false;
 
@@ -358,15 +347,30 @@ bool analyzeWindow(float &bpmOut, float &qualityOut) {
   float meanI = sumI / WINDOW_SAMPLES;
   float meanR = sumR / WINDOW_SAMPLES;
 
-  sqPre[0] = 0;
+  // [FIX] Linear detrending: hapus kemiringan drift 4 detik pada IR & Red
+  // agar autokorelasi tidak menurun monoton (r = -1.00) saat DC bergeser pelan
+  const float halfN = 0.5f * (WINDOW_SAMPLES - 1);
+  const float denomIdx = (float)WINDOW_SAMPLES * ((float)WINDOW_SAMPLES * WINDOW_SAMPLES - 1.0f) / 12.0f;
+  float numSlopeI = 0, numSlopeR = 0;
   for (uint16_t i = 0; i < WINDOW_SAMPLES; i++) {
     linBuf[i] -= meanI;
-    sqPre[i + 1] = sqPre[i] + linBuf[i] * linBuf[i];
+    float vRed = winRed[(winHead + i) % WINDOW_SAMPLES] - meanR;
+    float di = (float)i - halfN;
+    numSlopeI += di * linBuf[i];
+    numSlopeR += di * vRed;
   }
+  float slopeI = numSlopeI / denomIdx;
+  float slopeR = numSlopeR / denomIdx;
+
+  sqPre[0] = 0;
   float eRed = 0;
   for (uint16_t i = 0; i < WINDOW_SAMPLES; i++) {
-    float v = winRed[(winHead + i) % WINDOW_SAMPLES] - meanR;
-    eRed += v * v;
+    float di = (float)i - halfN;
+    linBuf[i] -= slopeI * di;
+    sqPre[i + 1] = sqPre[i] + linBuf[i] * linBuf[i];
+
+    float vRed = (winRed[(winHead + i) % WINDOW_SAMPLES] - meanR) - slopeR * di;
+    eRed += vRed * vRed;
   }
   float acIr  = sqrtf(sqPre[WINDOW_SAMPLES] / WINDOW_SAMPLES);
   float acRed = sqrtf(eRed / WINDOW_SAMPLES);
@@ -379,15 +383,14 @@ bool analyzeWindow(float &bpmOut, float &qualityOut) {
     return false;
   }
 
-  // [FIX] Hitung SpO2 segera setelah sinyal AC terbukti valid, sebelum pengecekan puncak HR
   updateSpO2(acIr, acRed);
 
   // 2. Autokorelasi ternormalisasi untuk lag LAG_MIN-1 .. LAG_MAX+1
   for (uint16_t lag = LAG_MIN - 1; lag <= LAG_MAX + 1; lag++) {
     float sum = 0;
     for (uint16_t i = lag; i < WINDOW_SAMPLES; i++) sum += linBuf[i] * linBuf[i - lag];
-    float e1 = sqPre[WINDOW_SAMPLES] - sqPre[lag];   // sum x[i]^2, i = lag..W-1
-    float e2 = sqPre[WINDOW_SAMPLES - lag];          // sum x[i]^2, i = 0..W-lag-1
+    float e1 = sqPre[WINDOW_SAMPLES] - sqPre[lag];
+    float e2 = sqPre[WINDOW_SAMPLES - lag];
     float den = sqrtf(e1 * e2);
     acorr[lag] = (den > 0) ? (sum / den) : 0;
   }
@@ -417,6 +420,10 @@ bool analyzeWindow(float &bpmOut, float &qualityOut) {
   }
   if (lagBest == 0) return false;
 
+  if (lagBest * 2 <= LAG_MAX && acorr[lagBest * 2] > acorr[lagBest] * 1.05f) {
+    lagBest *= 2;
+  }
+
   // 4. Interpolasi parabola untuk presisi di bawah 1 sampel
   float y1 = acorr[lagBest - 1], y2 = acorr[lagBest], y3 = acorr[lagBest + 1];
   float denom = y1 - 2.0f * y2 + y3;
@@ -426,7 +433,7 @@ bool analyzeWindow(float &bpmOut, float &qualityOut) {
   float lagF = (float)lagBest + delta;
 
   float bpm = 60.0f * 1000.0f / (lagF * (float)SAMPLE_PERIOD_MS);
-  if (bpm < 40.0f || bpm > 200.0f) return false;
+  if (bpm < 50.0f || bpm > 140.0f) return false;
 
   bpmOut = bpm;
   qualityOut = acorr[lagBest];
@@ -447,13 +454,18 @@ bool analyzeWindow(float &bpmOut, float &qualityOut) {
   return true;
 }
 
-// Terima estimasi BPM baru: tolak lonjakan sesaat, median dari beberapa estimasi terakhir
-void acceptHr(float bpm) {
-  if (hrCount >= 3) {
+// [FIX] Langsung tampilkan estimasi ke-1 bila kualitasnya kuat (>= 0.50),
+// namun tetap validasi silang dengan estimasi berikutnya bila menyimpang > 25%.
+void acceptHr(float bpm, float quality) {
+  if (hrCount == 1 && fabsf(bpm - hrBuf[0]) > hrBuf[0] * HR_JUMP_RATIO) {
+    hrCount = 0;
+    hrIdx = 0;
+    bpmTarget = 0;
+  } else if (hrCount >= 2) {
     float med = medianOf(hrBuf, hrCount);
     if (fabsf(bpm - med) > med * HR_JUMP_RATIO) {
-      if (++hrReject < 3) return;     // anggap gangguan sesaat, nilai lama dipertahankan
-      hrCount = 0;                    // 3x berturut-turut menyimpang: laju memang berubah
+      if (++hrReject < 3) return;
+      hrCount = 0;
       hrIdx = 0;
     }
   }
@@ -461,28 +473,31 @@ void acceptHr(float bpm) {
   hrBuf[hrIdx] = bpm;
   hrIdx = (hrIdx + 1) % HR_BUF;
   if (hrCount < HR_BUF) hrCount++;
-  bpmTarget = medianOf(hrBuf, hrCount);
   lastValidHrSample = sampleCounter;
+
+  if (hrCount >= MIN_HR_EST || (hrCount == 1 && quality >= HR_INSTANT_QUALITY)) {
+    bpmTarget = medianOf(hrBuf, hrCount);
+  }
 }
 
 void updateShownValues() {
+  if (inDropout) return;
+
   float bpm = 0, q = 0;
   if (analyzeWindow(bpm, q)) {
     lastQuality = q;
-    acceptHr(bpm);
+    acceptHr(bpm, q);
   }
 
-  // Timeout BPM: tidak ada estimasi valid terlalu lama
   if ((sampleCounter - lastValidHrSample) * SAMPLE_PERIOD_MS > HR_TIMEOUT_MS) {
     hrCount = 0;
     hrIdx = 0;
     hrReject = 0;
     bpmTarget = 0;
     shownBpm = 0;
-    lastValidHrSample = sampleCounter;   // cegah reset berulang tiap update
+    lastValidHrSample = sampleCounter;
   }
 
-  // Timeout SpO2
   if ((sampleCounter - lastValidSpo2Sample) * SAMPLE_PERIOD_MS > SPO2_TIMEOUT_MS) {
     spo2Target = 0;
     shownSpo2 = 0;
@@ -491,7 +506,6 @@ void updateShownValues() {
     lastValidSpo2Sample = sampleCounter;
   }
 
-  // BPM: naik/turun pelan, tapi perubahan besar (>10 BPM) boleh 2x lebih cepat
   if (bpmTarget > 0) {
     if (shownBpm == 0) {
       shownBpm = bpmTarget;
@@ -509,8 +523,6 @@ void updateShownValues() {
 
 // ===================== PROSES SAMPEL =====================
 void processSample(long redValue, long irValue) {
-  // Dropout sesaat (jari bergeser, IR jatuh di bawah ambang): sampel dilewati,
-  // jendela dimulai ulang saat sinyal kembali. Nilai yang tampil dipertahankan.
   if (irValue < FINGER_THRESHOLD) {
     inDropout = true;
     return;
@@ -527,7 +539,6 @@ void processSample(long redValue, long irValue) {
     return;
   }
 
-  // Sinyal bergeser jauh (jari ditekan/dilonggarkan) -> kalibrasi ulang LED
   if (signalOutOfBand(redValue, irValue)) {
     if (++outBandCount >= OUT_BAND_SAMPLES) {
       outBandCount = 0;
@@ -620,7 +631,7 @@ void tampilkanHasil(int bpm, int spo2, bool pulse, int progress) {
       display.print(progress);
       display.print(F("%..."));
     } else {
-      display.print(F("Hitung..."));  // [FIX] Menggantikan "Tahan..."
+      display.print(F("Hitung..."));
     }
   } else if (bpm < 60) {
     display.print(F("Rendah"));
@@ -655,7 +666,6 @@ void setup() {
   if (initSensor()) {
     Serial.println(F("[OK] OXYBEAT siap digunakan."));
   } else {
-    // Tidak berhenti: loop() akan mencoba init ulang otomatis
     Serial.println(F("[ERROR] MAX30102 tidak ditemukan! Mencoba lagi..."));
   }
 
@@ -683,7 +693,6 @@ void loop() {
 
   unsigned long nowMs = millis();
 
-  // --- Watchdog sensor: sensor terlepas / hang -> coba init ulang ---
   if (nowMs - lastSampleMs > SENSOR_TIMEOUT_MS) {
     if (nowMs - lastRetryMs >= SENSOR_TIMEOUT_MS) {
       lastRetryMs = nowMs;
@@ -706,7 +715,6 @@ void loop() {
     updateShownValues();
   }
 
-  // --- Pantau suhu die hanya saat standby (tidak mengganggu pengukuran) ---
   if (!fingerPresent && nowMs - lastTempMs >= TEMP_INTERVAL_MS) {
     lastTempMs = nowMs;
     float t = particleSensor.readTemperature();
@@ -716,7 +724,6 @@ void loop() {
     if (t > TEMP_WARN_C) Serial.println(F("[WARN] Suhu sensor tinggi, cek power/wiring!"));
   }
 
-  // --- Redupkan OLED saat standby lama (mencegah burn-in) ---
   bool shouldDim = !fingerPresent && (nowMs - standbySinceMs > STANDBY_DIM_MS);
   if (shouldDim != oledDimmed) {
     oledDimmed = shouldDim;
@@ -733,7 +740,6 @@ void loop() {
       Serial.print(F(" | RED="));
       Serial.println(lastRed);
     } else {
-      // Progress = kesiapan data nyata: kalibrasi LED + warm-up filter + pengisian jendela
       uint32_t sinceSettle = sampleCounter - settleStartSample;
       uint32_t done = (sinceSettle < SETTLE_SAMPLES ? sinceSettle : SETTLE_SAMPLES) + filtWarm + winCount;
       const uint32_t total = (uint32_t)SETTLE_SAMPLES + FILTER_WARMUP_SAMPLES + WINDOW_SAMPLES;
@@ -760,5 +766,5 @@ void loop() {
     }
   }
 
-  delay(2);  // Beri napas ke CPU & kurangi polling I2C; FIFO sensor (32 sampel = 320 ms) tetap aman
+  delay(2);
 }
