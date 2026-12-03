@@ -1,8 +1,17 @@
 #include <Wire.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "MAX30105.h"
-// OXYBEAT v3.2 - Autokorelasi 4 detik + Linear Detrending (anti baseline drift)
+// OXYBEAT v3.3 - Autokorelasi 4 detik + Linear Detrending + IoT ThingSpeak
+
+// ===================== KONFIGURASI WIFI & THINGSPEAK =====================
+const char* WIFI_SSID      = "sunardi ho";     // Wajib jaringan 2.4 GHz (ESP32 tidak mendukung 5 GHz)
+const char* WIFI_PASSWORD  = "88888888"; // Isi "" jika WiFi tanpa password
+const char* TS_API_KEY     = "OT5TLEMB0B4P3EG2";   // Write API Key ThingSpeak
+const char* TS_SERVER      = "http://api.thingspeak.com/update";
+const uint32_t TS_INTERVAL_MS = 16000;             // Jeda minimal akun gratis ThingSpeak (> 15 detik)
 
 // ===================== KONFIGURASI OLED & I2C =====================
 #define SCREEN_WIDTH  128
@@ -11,14 +20,13 @@
 #define OLED_ADDRESS  0x3C
 
 const uint32_t I2C_CLOCK_HZ    = 100000;  // Clock bus untuk sensor (stabil di breadboard)
-const uint32_t OLED_CLOCK_SEND = 400000;  // Clock hanya saat mengirim frame ke OLED.
-                                          // Jika layar glitch, ganti jadi 100000.
+const uint32_t OLED_CLOCK_SEND = 400000;  // Clock hanya saat mengirim frame ke OLED
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET,
                          OLED_CLOCK_SEND, I2C_CLOCK_HZ);
 MAX30105 particleSensor;
 
-#define DEBUG_HR 1   // 1 = cetak hasil tiap analisis ke Serial (diagnosa), 0 = matikan
+#define DEBUG_HR 1   // 1 = cetak hasil tiap analisis ke Serial, 0 = matikan
 
 // ===================== PARAMETER UMUM =====================
 const uint32_t SAMPLE_PERIOD_MS    = 10;      // 200Hz / avg 2 = 100Hz -> 10 ms per sampel
@@ -41,41 +49,40 @@ const long AGC_TARGET_LOW     = 40000;
 const long AGC_TARGET_HIGH    = 100000;
 const uint16_t AGC_EVAL_SAMPLES = 15;   // Evaluasi tiap 150 ms
 
-// Re-kalibrasi otomatis jika sinyal bergeser jauh setelah settle
 const long     SAT_LEVEL         = 200000;
 const long     WEAK_LEVEL        = 25000;
-const uint16_t OUT_BAND_SAMPLES  = 50;   // 0.5 detik berturut-turut
+const uint16_t OUT_BAND_SAMPLES  = 50;
 
 // ===================== PARAMETER FILTER & ANALISIS BPM =====================
 const uint16_t WINDOW_SAMPLES    = 400;    // Jendela analisis 4 detik
-const uint16_t LAG_MIN           = 43;     // Maksimal ~140 BPM (blokir harmonik T/2 ~150 BPM)
-const uint16_t LAG_MAX           = 120;    // Minimal 50 BPM (blokir subharmonik 2T ~40 BPM)
+const uint16_t LAG_MIN           = 43;     // Maksimal ~140 BPM (blokir harmonik T/2)
+const uint16_t LAG_MAX           = 120;    // Minimal 50 BPM (blokir subharmonik 2T)
 const float    DC_ALPHA          = 0.04f;  // High-pass ~0.6 Hz
-const float    LP_ALPHA          = 0.20f;  // Low-pass 2 tahap ~2.5 Hz (redam takik dicrotic)
-const uint16_t FILTER_WARMUP_SAMPLES = 50; // Sampel awal filter dibuang
-const float    MOTION_RATIO      = 0.10f;  // Lonjakan DC > 10% = gerakan jari -> mulai ulang jendela
-const float    HR_MIN_QUALITY    = 0.35f;  // Korelasi minimal agar hasil dipercaya (0..1)
-const float    HR_INSTANT_QUALITY = 0.50f; // [FIX] Kualitas minimal agar estimasi ke-1 langsung tampil
-const float    PEAK_PICK_RATIO   = 0.75f;  // Pilih puncak pertama >= 75% puncak tertinggi (anti 2T)
-const float    HR_JUMP_RATIO     = 0.25f;  // Estimasi menyimpang > 25% dari median dianggap gangguan
-const byte     HR_BUF            = 5;      // Median dari 5 estimasi terakhir
-const byte     MIN_HR_EST        = 2;      // Butuh 2 estimasi jika kualitas awal di bawah 0.50
+const float    LP_ALPHA          = 0.20f;  // Low-pass 2 tahap ~2.5 Hz
+const uint16_t FILTER_WARMUP_SAMPLES = 50;
+const float    MOTION_RATIO      = 0.10f;
+const float    HR_MIN_QUALITY    = 0.35f;
+const float    HR_INSTANT_QUALITY = 0.50f;
+const float    PEAK_PICK_RATIO   = 0.75f;
+const float    HR_JUMP_RATIO     = 0.25f;
+const byte     HR_BUF            = 5;
+const byte     MIN_HR_EST        = 2;
 
 // ===================== PARAMETER SPO2 =====================
-const float SPO2_MIN_VALID = 85.0f;        // Tolak pembacaan artifak ekstrem di bawah 85%
-const float AC_IR_MIN      = 30.0f;        // RMS AC minimal untuk HR
-const float AC_IR_SPO2_MIN = 150.0f;       // Perfusi AC minimal agar rasio SpO2 akurat
+const float SPO2_MIN_VALID = 85.0f;
+const float AC_IR_MIN      = 30.0f;
+const float AC_IR_SPO2_MIN = 150.0f;
 const float AC_RED_MIN     = 10.0f;
 const byte  SPO2_BUF       = 6;
-const byte  MIN_SPO2_EST   = 1;            // [FIX] Aman memakai 1 jendela karena sinyal sudah di-detrend
+const byte  MIN_SPO2_EST   = 1;
 
 // ===================== TIMEOUT & PROTEKSI =====================
-const uint32_t HR_TIMEOUT_MS      = 10000;   // Nilai BPM dipertahankan sampai 10 detik tanpa estimasi valid
+const uint32_t HR_TIMEOUT_MS      = 10000;
 const uint32_t SPO2_TIMEOUT_MS    = 12000;
-const uint32_t SENSOR_TIMEOUT_MS  = 2000;    // Tidak ada sampel selama ini -> coba init ulang
-const uint32_t TEMP_INTERVAL_MS   = 15000;   // Baca suhu die (hanya saat tidak ada jari)
+const uint32_t SENSOR_TIMEOUT_MS  = 2000;
+const uint32_t TEMP_INTERVAL_MS   = 15000;
 const float    TEMP_WARN_C        = 45.0f;
-const uint32_t STANDBY_DIM_MS     = 60000;   // Redupkan OLED setelah 1 menit standby
+const uint32_t STANDBY_DIM_MS     = 60000;
 
 // ===================== VARIABEL LED =====================
 byte redLedAmp = LED_START_AMP;
@@ -95,11 +102,11 @@ float winRed[WINDOW_SAMPLES];
 uint16_t winHead = 0;
 uint16_t winCount = 0;
 
-float linBuf[WINDOW_SAMPLES];          // salinan berurutan untuk autokorelasi
-float sqPre[WINDOW_SAMPLES + 1];       // jumlah kumulatif kuadrat
+float linBuf[WINDOW_SAMPLES];
+float sqPre[WINDOW_SAMPLES + 1];
 float acorr[LAG_MAX + 2];
 
-// ===================== VARIABEL HASIL =====================
+// ===================== VARIABEL HASIL & IOT =====================
 float hrBuf[HR_BUF];
 byte hrCount = 0;
 byte hrIdx = 0;
@@ -119,6 +126,10 @@ float shownSpo2 = 0;
 
 bool beatIndicator = false;
 uint32_t lastPulseVisSample = 0;
+
+unsigned long lastThingSpeakMs = 0;
+unsigned long lastUploadBadgeMs = 0;
+bool hasSentInSession = false;
 
 // ===================== STATE UMUM =====================
 uint32_t sampleCounter = 0;
@@ -174,6 +185,7 @@ void resetSensorData() {
   agcSampleCount = 0;
   outBandCount = 0;
   inDropout = false;
+  hasSentInSession = false;
   restartWindow();
 }
 
@@ -210,6 +222,95 @@ bool initSensor() {
   return true;
 }
 
+// ===================== WIFI & THINGSPEAK =====================
+void connectWiFi() {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(10, 20);
+  display.println(F("Menghubungkan WiFi..."));
+  display.setCursor(10, 34);
+  display.println(WIFI_SSID);
+  display.display();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  Serial.print(F("[WIFI] Menghubungkan ke "));
+  Serial.print(WIFI_SSID);
+
+  // Batasi maksimal 8 detik agar alat tetap jalan jika WiFi tidak tersedia
+  uint8_t attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 16) {
+    delay(500);
+    Serial.print(F("."));
+    attempts++;
+  }
+  Serial.println();
+
+  display.clearDisplay();
+  display.setCursor(10, 20);
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print(F("[WIFI] Terhubung! IP: "));
+    Serial.println(WiFi.localIP());
+    display.println(F("WiFi Terhubung!"));
+    display.setCursor(10, 34);
+    display.print(F("IP: "));
+    display.println(WiFi.localIP());
+  } else {
+    Serial.println(F("[WIFI] Gagal/Timeout, lanjut mode lokal."));
+    display.println(F("WiFi Offline"));
+    display.setCursor(10, 34);
+    display.println(F("Mode Lokal Aktif"));
+  }
+  display.display();
+  delay(1500);
+}
+
+void sendToThingSpeak(int bpm, int spo2) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println(F("[IOT] WiFi terputus, mencoba reconnect..."));
+    WiFi.reconnect();
+    return;
+  }
+
+  HTTPClient http;
+  http.setTimeout(3000); // Maksimal tunggu server 3 detik agar sensor tidak hang
+
+  String url = String(TS_SERVER) + "?api_key=" + String(TS_API_KEY) +
+               "&field1=" + String(bpm) + "&field2=" + String(spo2);
+
+  Serial.print(F("[IOT] Mengirim ke ThingSpeak -> BPM="));
+  Serial.print(bpm);
+  Serial.print(F(", SpO2="));
+  Serial.print(spo2);
+  Serial.println(F("%"));
+
+  http.begin(url);
+  int httpCode = http.GET();
+
+  if (httpCode > 0) {
+    String payload = http.getString();
+    Serial.print(F("[IOT] Berhasil! HTTP="));
+    Serial.print(httpCode);
+    Serial.print(F(" | Entry ID="));
+    Serial.println(payload);
+    if (httpCode == 200 && payload != "0") {
+      lastUploadBadgeMs = millis();
+    }
+  } else {
+    Serial.print(F("[IOT] Gagal kirim: "));
+    Serial.println(http.errorToString(httpCode));
+  }
+  http.end();
+
+  // Bersihkan sampel FIFO yang menumpuk selama proses HTTP GET dan mulai ulang jendela
+  flushSamples();
+  restartWindow();
+  lastSampleMs = millis();
+}
+
+// ===================== DETEKSI JARI & AUTO-AGC =====================
 bool updateFingerState(long ir) {
   if (ir >= FINGER_THRESHOLD) {
     lowIrCount = 0;
@@ -233,7 +334,6 @@ bool updateFingerState(long ir) {
   return fingerPresent;
 }
 
-// ===================== AUTO-AGC =====================
 int8_t agcDirection(long value, byte amp) {
   if (value > AGC_TARGET_HIGH && amp > MIN_LED_AMP) return -1;
   if (value < AGC_TARGET_LOW  && amp < MAX_LED_AMP) return +1;
@@ -336,7 +436,6 @@ void updateSpO2(float acIr, float acRed) {
 bool analyzeWindow(float &bpmOut, float &qualityOut) {
   if (winCount < WINDOW_SAMPLES) return false;
 
-  // 1. Salin berurutan (terlama -> terbaru) dan kurangi rata-rata
   float sumI = 0, sumR = 0;
   for (uint16_t i = 0; i < WINDOW_SAMPLES; i++) {
     uint16_t k = (winHead + i) % WINDOW_SAMPLES;
@@ -347,8 +446,6 @@ bool analyzeWindow(float &bpmOut, float &qualityOut) {
   float meanI = sumI / WINDOW_SAMPLES;
   float meanR = sumR / WINDOW_SAMPLES;
 
-  // [FIX] Linear detrending: hapus kemiringan drift 4 detik pada IR & Red
-  // agar autokorelasi tidak menurun monoton (r = -1.00) saat DC bergeser pelan
   const float halfN = 0.5f * (WINDOW_SAMPLES - 1);
   const float denomIdx = (float)WINDOW_SAMPLES * ((float)WINDOW_SAMPLES * WINDOW_SAMPLES - 1.0f) / 12.0f;
   float numSlopeI = 0, numSlopeR = 0;
@@ -385,7 +482,6 @@ bool analyzeWindow(float &bpmOut, float &qualityOut) {
 
   updateSpO2(acIr, acRed);
 
-  // 2. Autokorelasi ternormalisasi untuk lag LAG_MIN-1 .. LAG_MAX+1
   for (uint16_t lag = LAG_MIN - 1; lag <= LAG_MAX + 1; lag++) {
     float sum = 0;
     for (uint16_t i = lag; i < WINDOW_SAMPLES; i++) sum += linBuf[i] * linBuf[i - lag];
@@ -395,7 +491,6 @@ bool analyzeWindow(float &bpmOut, float &qualityOut) {
     acorr[lag] = (den > 0) ? (sum / den) : 0;
   }
 
-  // 3. Puncak tertinggi, lalu pilih puncak PERTAMA yang cukup tinggi (hindari kelipatan 2T)
   float rBest = -1;
   for (uint16_t lag = LAG_MIN; lag <= LAG_MAX; lag++) {
     if (acorr[lag] >= acorr[lag - 1] && acorr[lag] > acorr[lag + 1] && acorr[lag] > rBest) {
@@ -424,7 +519,6 @@ bool analyzeWindow(float &bpmOut, float &qualityOut) {
     lagBest *= 2;
   }
 
-  // 4. Interpolasi parabola untuk presisi di bawah 1 sampel
   float y1 = acorr[lagBest - 1], y2 = acorr[lagBest], y3 = acorr[lagBest + 1];
   float denom = y1 - 2.0f * y2 + y3;
   float delta = (denom < 0) ? 0.5f * (y1 - y3) / denom : 0;
@@ -454,8 +548,6 @@ bool analyzeWindow(float &bpmOut, float &qualityOut) {
   return true;
 }
 
-// [FIX] Langsung tampilkan estimasi ke-1 bila kualitasnya kuat (>= 0.50),
-// namun tetap validasi silang dengan estimasi berikutnya bila menyimpang > 25%.
 void acceptHr(float bpm, float quality) {
   if (hrCount == 1 && fabsf(bpm - hrBuf[0]) > hrBuf[0] * HR_JUMP_RATIO) {
     hrCount = 0;
@@ -560,8 +652,9 @@ void tampilkanStandby() {
   display.setTextColor(SSD1306_WHITE);
   display.drawRect(0, 0, 128, 16, SSD1306_WHITE);
   display.setTextSize(1);
-  display.setCursor(26, 4);
-  display.println(F("OXYBEAT READY"));
+  display.setCursor(16, 4);
+  display.print(F("OXYBEAT "));
+  display.println(WiFi.status() == WL_CONNECTED ? F("[WiFi]") : F("[OFF]"));
 
   display.setCursor(16, 30);
   display.println(F("Tempelkan Jari..."));
@@ -581,7 +674,7 @@ void tampilkanError() {
   display.display();
 }
 
-void tampilkanHasil(int bpm, int spo2, bool pulse, int progress) {
+void tampilkanHasil(int bpm, int spo2, bool pulse, int progress, bool justUploaded) {
   display.clearDisplay();
 
   // Header
@@ -589,7 +682,11 @@ void tampilkanHasil(int bpm, int spo2, bool pulse, int progress) {
   display.setTextColor(SSD1306_BLACK);
   display.setTextSize(1);
   display.setCursor(6, 3);
-  display.print(F("OXYBEAT MONITOR"));
+  display.print(F("OXYBEAT"));
+  if (justUploaded) {
+    display.setCursor(60, 3);
+    display.print(F("[SENT]"));
+  }
   display.setCursor(114, 3);
   display.print(pulse ? F("<3") : F("  "));
 
@@ -656,12 +753,7 @@ void setup() {
   }
   Wire.setClock(I2C_CLOCK_HZ);
 
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(18, 28);
-  display.println(F("Memulai OXYBEAT..."));
-  display.display();
+  connectWiFi();
 
   if (initSensor()) {
     Serial.println(F("[OK] OXYBEAT siap digunakan."));
@@ -715,6 +807,17 @@ void loop() {
     updateShownValues();
   }
 
+  // Kirim otomatis ke ThingSpeak saat BPM & SpO2 sudah valid (tiap 16 detik)
+  int bpmInt  = (int)(shownBpm + 0.5f);
+  int spo2Int = (int)(shownSpo2 + 0.5f);
+  if (fingerPresent && !inDropout && bpmInt > 0 && spo2Int > 0) {
+    if (!hasSentInSession || (nowMs - lastThingSpeakMs >= TS_INTERVAL_MS)) {
+      hasSentInSession = true;
+      lastThingSpeakMs = nowMs;
+      sendToThingSpeak(bpmInt, spo2Int);
+    }
+  }
+
   if (!fingerPresent && nowMs - lastTempMs >= TEMP_INTERVAL_MS) {
     lastTempMs = nowMs;
     float t = particleSensor.readTemperature();
@@ -744,8 +847,9 @@ void loop() {
       uint32_t done = (sinceSettle < SETTLE_SAMPLES ? sinceSettle : SETTLE_SAMPLES) + filtWarm + winCount;
       const uint32_t total = (uint32_t)SETTLE_SAMPLES + FILTER_WARMUP_SAMPLES + WINDOW_SAMPLES;
       int progress = (done >= total) ? 100 : (int)(done * 100UL / total);
+      bool justUploaded = (lastUploadBadgeMs > 0) && (nowMs - lastUploadBadgeMs < 2500);
 
-      tampilkanHasil((int)(shownBpm + 0.5), (int)(shownSpo2 + 0.5), beatIndicator, progress);
+      tampilkanHasil(bpmInt, spo2Int, beatIndicator, progress, justUploaded);
 
       Serial.print(F("IR="));
       Serial.print(lastIr);
@@ -760,9 +864,9 @@ void loop() {
       Serial.print(F("% | Q="));
       Serial.print((int)(lastQuality * 100));
       Serial.print(F(" | BPM="));
-      Serial.print((int)(shownBpm + 0.5));
+      Serial.print(bpmInt);
       Serial.print(F(" | SpO2="));
-      Serial.println((int)(shownSpo2 + 0.5));
+      Serial.println(spo2Int);
     }
   }
 
